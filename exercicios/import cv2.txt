@@ -1,0 +1,201 @@
+import cv2
+import os
+import numpy as np
+import mediapipe as mp
+from motor_fisio import AnalisadorFisio
+
+# --- CONFIGURAÇÕES ---
+MODEL_PATH = 'pose_landmarker_full.task'
+PASTA_EXERCICIOS = 'exercicios'
+IMG_EXEMPLO = os.path.join(PASTA_EXERCICIOS, 'exercicio1.jpg')
+IMG_AVISO = os.path.join("Aviso", "Aviso.png")
+
+
+def executar():
+    motor = AnalisadorFisio(MODEL_PATH)
+    cap = cv2.VideoCapture(0)
+    
+    # Carregar imagem de exemplo
+    img_ref = cv2.imread(IMG_EXEMPLO)
+    if img_ref is not None:
+        img_ref = cv2.resize(img_ref, (150, 150))
+
+    # Lista de etapas: primeiro um lado, depois o outro
+    etapas = ["DIREITO", "ESQUERDO"]
+    indice_etapa = 0
+    contagem_pose = 0
+    meta_frames = 120  # Aumentado para garantir o alongamento
+    
+    print("Iniciando Sequência de Alongamento...")
+
+    #(Novos , não ta no github) Criar janela em tela cheia
+    cv2.namedWindow('Vida em Movimento', cv2.WND_PROP_FULLSCREEN)
+    cv2.setWindowProperty('Vida em Movimento', cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+    while cap.isOpened() and indice_etapa < len(etapas):
+        lado_atual = etapas[indice_etapa]
+        ret, frame = cap.read()
+        if not ret: break
+        
+        frame = cv2.flip(frame, 1)
+        h, w, _ = frame.shape
+	
+	if mostrar_aviso:
+            h_img, w_img = img_aviso.shape[:2]
+
+            escala = 0.6
+            fator = min((w * escala) / w_img, (h * escala) / h_img)
+
+            novo_w = int(w_img * fator)
+            novo_h = int(h_img * fator)
+
+            aviso = cv2.resize(img_aviso, (novo_w, novo_h))
+
+            x_offset = (w - novo_w) // 2
+            y_offset = (h - novo_h) // 2
+
+            overlay = frame_final.copy()
+            overlay[y_offset:y_offset+novo_h, x_offset:x_offset+novo_w] = aviso
+
+            # botão iniciar (ajustado proporcional)
+            btn = (
+                x_offset + int(novo_w * 0.3),
+                y_offset + int(novo_h * 0.75),
+                x_offset + int(novo_w * 0.7),
+                y_offset + int(novo_h * 0.9)
+            )
+
+            if clique["clicou"]:
+                if btn[0] <= clique["x"] <= btn[2] and btn[1] <= clique["y"] <= btn[3]:
+                    mostrar_aviso = False
+                clique["clicou"] = False
+
+            cv2.imshow('Vida em Movimento', overlay)
+            cv2.waitKey(1)
+            continue
+
+        # Processamento IA
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        res = motor.detector.detect_for_video(mp_img, int(cap.get(cv2.CAP_PROP_POS_MSEC)))
+
+        inclinacao = 0
+        mao_ok = False
+        cor_status = (0, 0, 255)
+
+        if res.pose_landmarks:
+            landmarks = res.pose_landmarks[0]
+            nariz, pescoco, cintura, pulso, pts_braco = motor.extrair_dados_pose(landmarks, lado_atual)
+
+            inclinacao = motor.calcular_inclinacao(pescoco, cintura)
+            mao_ok = pulso[1] < nariz[1]  # Mão acima do nariz
+
+            # --- VALIDAÇÃO ---
+            meta_angular = 110 if lado_atual == "ESQUERDO" else 70
+            erro = abs(inclinacao - meta_angular)
+
+            if mao_ok:
+                verde = max(0, 255 - int(erro * 5))
+                vermelho = min(255, int(erro * 5))
+                cor_status = (vermelho, verde, 0)
+            else:
+                cor_status = (0, 0, 255)
+
+            if erro <= 20 and mao_ok:
+                contagem_pose += 1
+            else:
+                contagem_pose = max(0, contagem_pose - 1)
+
+            # --- DESENHO DO ESQUELETO ---
+            cv2.line(frame, (int(pescoco[0]*w), int(pescoco[1]*h)), (int(cintura[0]*w), int(cintura[1]*h)), cor_status, 2)
+            for i in range(len(pts_braco)-1):
+                s, e = landmarks[pts_braco[i]], landmarks[pts_braco[i+1]]
+                cv2.line(frame, (int(s.x*w), int(s.y*h)), (int(e.x*w), int(e.y*h)), cor_status, 3)
+
+        # --- INTERFACE VISUAL ---
+        if img_ref is not None:
+            frame[10:160, w-160:w-10] = img_ref
+            cv2.rectangle(frame, (w-160, 10), (w-10, 160), (255, 255, 255), 2)
+
+        # Barra de Progresso
+        prog = int((contagem_pose / meta_frames) * 200)
+        cv2.rectangle(frame, (10, 50), (210, 80), (40, 40, 40), -1)
+        cv2.rectangle(frame, (10, 50), (10 + min(prog, 200), 80), (0, 255, 0), -1)
+        
+        # --- MENSAGENS SEPARADAS (corrigidas) ---
+        if lado_atual == "DIREITO":
+            braco_para_usar = "ESQUERDO"
+        else:
+            braco_para_usar = "DIREITO"
+
+        cv2.putText(frame, f"LEVANTE O BRACO: {braco_para_usar}", (10, 110),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+        cv2.putText(frame, f"ALONGAR LADO: {lado_atual}", (10, 135),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+        # Feedback de Ângulo
+        cv2.putText(frame, f"Inclinacao: {int(inclinacao)} deg", (10, h-20), 1, 1.5, cor_status, 2)
+
+        # Lógica de Troca de Etapa
+        if contagem_pose >= meta_frames:
+            indice_etapa += 1
+            contagem_pose = 0
+            cv2.putText(frame, "OTIMO! TROCANDO LADO...", (w//4, h//2), 1, 2, (255, 255, 0), 3)
+            cv2.imshow('Vida em Movimento', frame)
+            cv2.waitKey(2000)
+
+        cv2.imshow('Vida em Movimento', frame)
+        if cv2.waitKey(1) & 0xFF == 27:  # ESC para sair
+            break
+
+    print("Exercício Finalizado!")
+    motor.fechar()
+    cap.release()
+    cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    tela_boas_vindas()
+    executar()
+
+
+
+
+import cv2
+import mediapipe as mp
+import numpy as np
+
+class AnalisadorFisio:
+    def __init__(self, model_path):
+        self.options = mp.tasks.vision.PoseLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=model_path),
+            running_mode=mp.tasks.vision.RunningMode.VIDEO
+        )
+        self.detector = mp.tasks.vision.PoseLandmarker.create_from_options(self.options)
+    
+    def calcular_inclinacao(self, pescoco, cintura):
+        dx = cintura[0] - pescoco[0]
+        dy = cintura[1] - pescoco[1]
+        radianos = np.arctan2(dy, dx)
+        return np.abs(radianos * 180.0 / np.pi)
+
+    def extrair_dados_pose(self, landmarks, lado):
+        """
+        Retorna os pontos necessários com base no lado escolhido.
+        Lado 'ESQUERDO': Inclina p/ esquerda, braço DIREITO por cima.
+        Lado 'DIREITO': Inclina p/ direita, braço ESQUERDO por cima.
+        """
+        # Pontos fixos (Tronco)
+        nariz = [landmarks[0].x, landmarks[0].y]
+        pescoco = [(landmarks[11].x + landmarks[12].x)/2, (landmarks[11].y + landmarks[12].y)/2]
+        cintura = [(landmarks[23].x + landmarks[24].x)/2, (landmarks[23].y + landmarks[24].y)/2]
+
+        if lado == "ESQUERDO":
+            pulso_alto = [landmarks[16].x, landmarks[16].y]  # Pulso Direito
+            pontos_desenho = [12, 14, 16]  # Ombro, Cotovelo, Pulso Direitos
+        else:
+            pulso_alto = [landmarks[15].x, landmarks[15].y]  # Pulso Esquerdo
+            pontos_desenho = [11, 13, 15]  # Ombro, Cotovelo, Pulso Esquerdos
+
+        return nariz, pescoco, cintura, pulso_alto, pontos_desenho
+
+    def fechar(self):
+        self.detector.close()
